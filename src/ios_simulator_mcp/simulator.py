@@ -20,8 +20,6 @@ import io
 class SimulatorController:
     """Controls an iOS Simulator instance."""
 
-    DEFAULT_DEVICE_NAME = "iPhone 16 Pro"
-
     def __init__(self, udid: Optional[str] = None):
         self.udid = udid
         self._recording_process: Optional[subprocess.Popen] = None
@@ -93,41 +91,51 @@ class SimulatorController:
         return None
 
     def boot_simulator(self, udid: Optional[str] = None) -> Tuple[bool, str]:
-        """Boot a simulator by UDID."""
-        target_udid = udid or self.udid
-        if not target_udid:
-            return False, "No UDID specified"
+        """Boot a simulator by UDID.
 
-        result = self._run_simctl(["boot", target_udid])
+        The target is never inferred: without udid the call fails instead of
+        booting a previously used or default device.
+        """
+        if not udid:
+            return False, self.no_target_message()
+
+        known_udids = {d.get("udid") for d in self.list_simulators()}
+        if udid not in known_udids:
+            return False, (
+                f"Unknown simulator UDID: {udid}. "
+                "Use list_device_udids to inspect."
+            )
+
+        result = self._run_simctl(["boot", udid])
         if result.returncode == 0:
-            self.udid = target_udid
+            self.udid = udid
             # Connect idb to the booted simulator
-            self._run_idb(["connect", target_udid])
-            return True, f"Booted simulator {target_udid}"
+            self._run_idb(["connect", udid])
+            return True, f"Booted simulator {udid}"
         else:
             # Check if already booted
             if "current state: Booted" in result.stderr:
-                self.udid = target_udid
-                self._run_idb(["connect", target_udid])
-                return True, f"Simulator {target_udid} already booted"
+                self.udid = udid
+                self._run_idb(["connect", udid])
+                return True, f"Simulator {udid} already booted"
             return False, result.stderr
 
     @staticmethod
-    def _match_device_by_name(query: str, devices: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        """Match a device by name without substring false positives.
+    def _match_device_by_name(query: str, devices: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Return devices matching query, preferring exact name equality.
 
-        Prefer exact case-insensitive equality (e.g. "iPhone 17" must not match
-        "iPhone 17e" or "iPhone 17 Pro"). If no exact hit, allow a bounded
-        substring only when the character after the match is non-alphanumeric
-        or end-of-string (still prefers the shortest name among hits).
+        Exact matches win so "iPhone 17" never selects "iPhone 17e" or
+        "iPhone 17 Pro". Without an exact hit, a bounded substring match is
+        allowed (the character after the match must not be alphanumeric).
+        Callers must reject ambiguous results instead of picking one.
         """
         needle = query.lower().strip()
         if not needle:
-            return None
+            return []
 
         exact = [d for d in devices if d.get("name", "").lower().strip() == needle]
         if exact:
-            return exact[0]
+            return exact
 
         bounded: List[Dict[str, Any]] = []
         for device in devices:
@@ -140,59 +148,110 @@ class SimulatorController:
                 # "iphone 17" must not match "iphone 17e"
                 continue
             bounded.append(device)
-
-        if not bounded:
-            return None
-
-        # Prefer shortest name so "iPhone 17" beats "iPhone 17 Pro" on substring fallback
-        bounded.sort(key=lambda d: len(d.get("name", "")))
-        return bounded[0]
+        return bounded
 
     def find_and_boot_simulator(self, device_name: Optional[str] = None) -> Tuple[bool, str]:
-        """Find a suitable simulator and boot it.
+        """Boot the simulator matching device_name.
 
-        Priority:
-        1. Use already booted simulator
-        2. Boot simulator matching device_name if provided
-        3. Boot default device (iPhone 16 Pro)
-        4. Boot latest available iPhone
+        Ambiguous names are rejected instead of picking one, so a run cannot
+        land on an unintended device.
         """
-        # Check for already booted simulators
-        booted = self.list_booted_simulators()
-        if booted:
-            self.udid = booted[0]["udid"]
-            # Ensure idb is connected
-            self._run_idb(["connect", self.udid])
-            return True, f"Using already booted simulator: {booted[0].get('name', self.udid)}"
+        if not device_name:
+            return False, self.no_target_message()
 
-        # Find a simulator to boot
-        all_devices = self.list_simulators()
-        available = [d for d in all_devices if d.get("isAvailable", False)]
-
+        available = [d for d in self.list_simulators() if d.get("isAvailable", False)]
         if not available:
             return False, "No available simulators found"
 
-        query = (device_name or self.DEFAULT_DEVICE_NAME).strip()
-        target_device = self._match_device_by_name(query, available)
-
-        if not target_device and device_name:
+        matches = self._match_device_by_name(device_name, available)
+        if not matches:
             return False, (
-                f"No simulator matching '{device_name}'. "
-                f"Use an exact device name (e.g. '{self.DEFAULT_DEVICE_NAME}')."
+                f"No simulator matches device_name '{device_name}'. "
+                "Use list_device_udids to inspect."
+            )
+        if len(matches) > 1:
+            names = ", ".join(
+                f"{d.get('name', 'Unknown')} ({d.get('udid', '')})" for d in matches
+            )
+            return False, (
+                f"device_name '{device_name}' matches multiple simulators: "
+                f"{names}. Pass udid instead."
             )
 
-        # Fallback: latest available iPhone when default device is missing
-        if not target_device:
-            iphones = [d for d in available if "iPhone" in d.get("name", "")]
-            if iphones:
-                # Sort by name to get latest (iPhone 15 > iPhone 14, etc.)
-                iphones.sort(key=lambda x: x.get("name", ""), reverse=True)
-                target_device = iphones[0]
-            else:
-                target_device = available[0]
+        return self.boot_simulator(matches[0]["udid"])
 
-        # Boot the selected device
-        return self.boot_simulator(target_device["udid"])
+    def list_device_udids(self) -> Dict[str, Any]:
+        """Return all and booted simulator summaries with UDIDs."""
+        def summarize(device: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                "name": device.get("name", "Unknown"),
+                "udid": device.get("udid", ""),
+                "state": device.get("state", "Unknown"),
+                "runtime": device.get("runtime", ""),
+            }
+
+        all_devices = [summarize(d) for d in self.list_simulators() if d.get("udid")]
+        booted = [d for d in all_devices if d.get("state") == "Booted"]
+        return {
+            "all": all_devices,
+            "booted": booted,
+            "booted_count": len(booted),
+            "all_count": len(all_devices),
+        }
+
+    def no_target_message(self) -> str:
+        """Explain how to choose a simulator when none was specified."""
+        booted = self.list_booted_simulators()
+        if booted:
+            names = ", ".join(
+                f"{d.get('name', 'Unknown')} ({d.get('udid', '')})" for d in booted
+            )
+            return (
+                "No simulator specified. Pass udid to choose a device; "
+                f"Booted: {names}."
+            )
+        return (
+            "No simulator specified. Pass udid to choose a device. "
+            "Use list_device_udids to inspect available simulators."
+        )
+
+    def ensure_ready(
+        self,
+        auto_boot: bool = True,
+        udid: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """Bind to the simulator named by udid.
+
+        The target is never inferred: without udid the call fails so an
+        operation cannot land on a simulator the caller did not choose.
+        Optionally boot the requested device when it is not running.
+        """
+        if not udid:
+            return False, self.no_target_message()
+
+        device = next(
+            (d for d in self.list_simulators() if d.get("udid") == udid), None
+        )
+        if not device:
+            return False, (
+                f"Unknown simulator UDID: {udid}. "
+                "Use list_device_udids to inspect."
+            )
+
+        if device.get("state") != "Booted":
+            if not auto_boot:
+                return False, (
+                    f"Simulator {device.get('name', udid)} ({udid}) is "
+                    f"{device.get('state', 'Unknown')}, not Booted. "
+                    "Boot it with boot_simulator first."
+                )
+            success, message = self.boot_simulator(udid)
+            if not success:
+                return False, message
+
+        self.udid = udid
+        self._run_idb(["connect", udid])
+        return True, f"Using simulator: {device.get('name', udid)}"
 
     def connect(self, udid: str) -> Tuple[bool, str]:
         """Connect to a specific simulator by UDID."""
@@ -204,16 +263,15 @@ class SimulatorController:
 
     def shutdown_simulator(
         self,
+        udid: Optional[str] = None,
         device_name: Optional[str] = None,
         shutdown_all: bool = False,
         force: bool = True,
     ) -> Tuple[bool, str]:
         """Shut down a simulator. With force=True, also kills the Simulator app.
 
-        Priority for target device when shutdown_all is False:
-        1. device_name match
-        2. current self.udid
-        3. first booted simulator
+        Unless shutdown_all is set, the target must be given by udid or by a
+        device name that matches exactly one simulator; nothing is inferred.
         """
         if self._recording_process is not None:
             self.stop_screen_recording()
@@ -228,40 +286,45 @@ class SimulatorController:
                 messages.append(f"simctl shutdown all: {result.stderr.strip() or result.stdout.strip()}")
             self.udid = None
         else:
-            target_udid = None
-            target_name = None
+            if udid:
+                target = next(
+                    (d for d in self.list_simulators() if d.get("udid") == udid),
+                    None,
+                )
+                if not target:
+                    return False, (
+                        f"Unknown simulator UDID: {udid}. "
+                        "Use list_device_udids to inspect."
+                    )
+            elif device_name:
+                matches = self._match_device_by_name(device_name, self.list_simulators())
+                if not matches:
+                    return False, (
+                        f"No simulator matches device_name '{device_name}'. "
+                        "Use list_device_udids to inspect."
+                    )
+                if len(matches) > 1:
+                    names = ", ".join(
+                        f"{d.get('name', 'Unknown')} ({d.get('udid', '')})"
+                        for d in matches
+                    )
+                    return False, (
+                        f"device_name '{device_name}' matches multiple simulators: "
+                        f"{names}. Pass udid instead."
+                    )
+                target = matches[0]
+            else:
+                return False, self.no_target_message()
 
-            if device_name:
-                matched = self._match_device_by_name(device_name, self.list_simulators())
-                if not matched:
-                    return False, f"No simulator matching '{device_name}'"
-                target_udid = matched.get("udid")
-                target_name = matched.get("name")
-
-            if not target_udid and self.udid:
-                target_udid = self.udid
-                info = self.get_device_info()
-                target_name = info.get("name") if info else target_udid
-
-            if not target_udid:
-                booted = self.list_booted_simulators()
-                if booted:
-                    target_udid = booted[0].get("udid")
-                    target_name = booted[0].get("name", target_udid)
-
-            if not target_udid:
-                if force:
-                    killed = self._force_kill_simulator_app()
-                    return True, "No booted simulator; " + killed
-                return False, "No simulator to shut down"
+            target_udid = target.get("udid")
+            target_name = target.get("name", target_udid)
 
             result = self._run_simctl(["shutdown", target_udid], timeout=60)
-            label = target_name or target_udid
             if result.returncode == 0 or "current state: Shutdown" in (result.stderr or ""):
-                messages.append(f"Shut down simulator: {label}")
+                messages.append(f"Shut down simulator: {target_name}")
             else:
                 messages.append(
-                    f"simctl shutdown failed for {label}: "
+                    f"simctl shutdown failed for {target_name}: "
                     f"{result.stderr.strip() or result.stdout.strip()}"
                 )
             if self.udid == target_udid:

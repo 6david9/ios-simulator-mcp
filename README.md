@@ -154,9 +154,15 @@ Then restart Claude Desktop.
 | Tool | Description |
 |------|-------------|
 | `list_simulators` | List all available simulators with state and UDID |
-| `boot_simulator` | Boot a simulator (default: exact `iPhone 16 Pro`; prefers already booted) |
-| `get_device_info` | Get info about connected simulator |
-| `shutdown_simulator` | Force-close simulator (`simctl shutdown` + optional `killall -9 Simulator`) |
+| `list_device_udids` | JSON with `all` and `booted` UDID lists |
+| `boot_simulator` | Boot by `udid` or a device name that matches exactly one simulator |
+| `get_device_info` | Get info about the simulator named by `udid` (required) |
+| `shutdown_simulator` | Shut down by `udid`/unique `device_name`, or `all=true` |
+
+Every device tool below also requires `udid`. The server never guesses or
+reuses a previously selected device: without `udid` a call fails and lists the
+Booted simulators, so an operation cannot land on the wrong one. Use
+`list_device_udids` to discover UDIDs.
 
 ### Screenshots & UI Inspection
 
@@ -207,11 +213,20 @@ Then restart Claude Desktop.
 
 Once configured, your MCP client can use these tools automatically. Here are some examples with Claude Code:
 
+### Choosing a device
+
+```
+1. list_device_udids
+2. boot_simulator with udid="<UDID>"   (only if not Booted)
+3. screenshot with udid="<UDID>"
+4. tap with udid="<UDID>", x=100, y=200
+```
+
 ### Visual verification after implementing a feature
 
 ```
 Claude: Let me check how the new balance screen looks.
-[Uses screenshot tool]
+[Uses screenshot with udid="<UDID>"]
 Claude: I can see the balance card is displaying correctly with the $50.00
 amount. However, the "Add Funds" button appears to be cut off on the right edge.
 Let me fix the padding...
@@ -221,21 +236,21 @@ Let me fix the padding...
 
 ```
 Claude: I'll test the login flow.
-[Uses launch_app with bundle_id "com.example.myapp"]
-[Uses screenshot to see current state]
-[Uses get_ui_hierarchy to find the email field coordinates]
-[Uses tap_and_type to enter email]
-[Uses tap to press login button]
+[Uses launch_app with udid="<UDID>", bundle_id "com.example.myapp"]
+[Uses screenshot with udid="<UDID>"]
+[Uses get_ui_hierarchy with udid="<UDID>"]
+[Uses tap_and_type with udid="<UDID>"]
+[Uses tap with udid="<UDID>"]
 [Uses wait for 2 seconds]
-[Uses screenshot to verify login succeeded]
+[Uses screenshot with udid="<UDID>"]
 ```
 
 ### Testing location-based features
 
 ```
 Claude: Let me test the pickup location feature in San Francisco.
-[Uses set_location with lat=37.7749, lng=-122.4194]
-[Uses screenshot to verify map updated]
+[Uses set_location with udid="<UDID>", lat=37.7749, lng=-122.4194]
+[Uses screenshot with udid="<UDID>"]
 ```
 
 ## Troubleshooting
@@ -262,12 +277,21 @@ pipx install fb-idb --python python3.11
 which idb  # Should show ~/.local/bin/idb
 ```
 
-### "No simulator connected"
+### "No simulator specified"
 
-The MCP will auto-connect to a booted simulator. If none is booted, use:
+Device tools require `udid`. Call `list_device_udids` to see `all` and
+`booted` devices, then pass the chosen `udid` on every device tool. The server
+never falls back to a previously selected or first-Booted simulator.
+
+If the target is not booted yet, use:
 ```
+boot_simulator with udid="<UDID>"
+# or
 boot_simulator with device_name="iPhone 16 Pro"
 ```
+
+A `device_name` that matches more than one simulator is rejected; pass `udid`
+in that case.
 
 Or boot one manually:
 ```bash
@@ -326,7 +350,10 @@ When the MCP client calls a tool:
 5. **App management** (`launch_app`, `terminate_app`) uses `idb` commands
 6. **Location** uses `xcrun simctl location`
 
-The MCP automatically connects to an already-booted simulator, or boots `iPhone 16 Pro` if none is running. Device name matching is exact first (so `iPhone 17` will not select `iPhone 17e`).
+The MCP never picks a simulator: every device tool requires `udid`.
+`boot_simulator` accepts a `udid` or a device name that matches exactly one
+simulator, and `shutdown_simulator` requires `udid`, a unique `device_name`, or
+`all=true`.
 
 ## Limitations
 
