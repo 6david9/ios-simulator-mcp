@@ -154,8 +154,9 @@ Then restart Claude Desktop.
 | Tool | Description |
 |------|-------------|
 | `list_simulators` | List all available simulators with state and UDID |
-| `boot_simulator` | Boot a simulator (auto-selects if none specified) |
+| `boot_simulator` | Boot a simulator (default: exact `iPhone 16 Pro`; prefers already booted) |
 | `get_device_info` | Get info about connected simulator |
+| `shutdown_simulator` | Force-close simulator (`simctl shutdown` + optional `killall -9 Simulator`) |
 
 ### Screenshots & UI Inspection
 
@@ -163,6 +164,9 @@ Then restart Claude Desktop.
 |------|-------------|
 | `screenshot` | Capture screenshot (returns image for visual inspection) |
 | `get_ui_hierarchy` | Get UI element tree with positions and labels |
+| `start_screen_recording` | Start `.mp4` screen recording (stop with `stop_screen_recording`) |
+| `stop_screen_recording` | Stop active recording and return the saved path |
+| `record_screen` | Record for a fixed duration, then stop and return the path |
 
 ### User Interactions
 
@@ -262,7 +266,7 @@ which idb  # Should show ~/.local/bin/idb
 
 The MCP will auto-connect to a booted simulator. If none is booted, use:
 ```
-boot_simulator with device_name="iPhone 15 Pro"
+boot_simulator with device_name="iPhone 16 Pro"
 ```
 
 Or boot one manually:
@@ -322,7 +326,7 @@ When the MCP client calls a tool:
 5. **App management** (`launch_app`, `terminate_app`) uses `idb` commands
 6. **Location** uses `xcrun simctl location`
 
-The MCP automatically connects to an already-booted simulator, or boots the latest iPhone if none is running.
+The MCP automatically connects to an already-booted simulator, or boots `iPhone 16 Pro` if none is running. Device name matching is exact first (so `iPhone 17` will not select `iPhone 17e`).
 
 ## Limitations
 

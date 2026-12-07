@@ -10,6 +10,7 @@ import base64
 import tempfile
 import os
 import time
+import signal
 import re
 from typing import Optional, Dict, Any, List, Tuple
 from PIL import Image
@@ -19,8 +20,12 @@ import io
 class SimulatorController:
     """Controls an iOS Simulator instance."""
 
+    DEFAULT_DEVICE_NAME = "iPhone 16 Pro"
+
     def __init__(self, udid: Optional[str] = None):
         self.udid = udid
+        self._recording_process: Optional[subprocess.Popen] = None
+        self._recording_path: Optional[str] = None
 
     def _run_simctl(self, args: List[str], timeout: int = 30) -> subprocess.CompletedProcess:
         """Run an xcrun simctl command."""
@@ -107,13 +112,50 @@ class SimulatorController:
                 return True, f"Simulator {target_udid} already booted"
             return False, result.stderr
 
+    @staticmethod
+    def _match_device_by_name(query: str, devices: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Match a device by name without substring false positives.
+
+        Prefer exact case-insensitive equality (e.g. "iPhone 17" must not match
+        "iPhone 17e" or "iPhone 17 Pro"). If no exact hit, allow a bounded
+        substring only when the character after the match is non-alphanumeric
+        or end-of-string (still prefers the shortest name among hits).
+        """
+        needle = query.lower().strip()
+        if not needle:
+            return None
+
+        exact = [d for d in devices if d.get("name", "").lower().strip() == needle]
+        if exact:
+            return exact[0]
+
+        bounded: List[Dict[str, Any]] = []
+        for device in devices:
+            name = device.get("name", "").lower()
+            idx = name.find(needle)
+            if idx < 0:
+                continue
+            end = idx + len(needle)
+            if end < len(name) and name[end].isalnum():
+                # "iphone 17" must not match "iphone 17e"
+                continue
+            bounded.append(device)
+
+        if not bounded:
+            return None
+
+        # Prefer shortest name so "iPhone 17" beats "iPhone 17 Pro" on substring fallback
+        bounded.sort(key=lambda d: len(d.get("name", "")))
+        return bounded[0]
+
     def find_and_boot_simulator(self, device_name: Optional[str] = None) -> Tuple[bool, str]:
         """Find a suitable simulator and boot it.
 
         Priority:
         1. Use already booted simulator
         2. Boot simulator matching device_name if provided
-        3. Boot latest available iPhone
+        3. Boot default device (iPhone 16 Pro)
+        4. Boot latest available iPhone
         """
         # Check for already booted simulators
         booted = self.list_booted_simulators()
@@ -130,16 +172,16 @@ class SimulatorController:
         if not available:
             return False, "No available simulators found"
 
-        target_device = None
+        query = (device_name or self.DEFAULT_DEVICE_NAME).strip()
+        target_device = self._match_device_by_name(query, available)
 
-        # Try to match device_name if provided
-        if device_name:
-            for device in available:
-                if device_name.lower() in device.get("name", "").lower():
-                    target_device = device
-                    break
+        if not target_device and device_name:
+            return False, (
+                f"No simulator matching '{device_name}'. "
+                f"Use an exact device name (e.g. '{self.DEFAULT_DEVICE_NAME}')."
+            )
 
-        # Otherwise pick latest iPhone
+        # Fallback: latest available iPhone when default device is missing
         if not target_device:
             iphones = [d for d in available if "iPhone" in d.get("name", "")]
             if iphones:
@@ -159,6 +201,91 @@ class SimulatorController:
         if result.returncode == 0:
             return True, f"Connected to {udid}"
         return False, result.stderr
+
+    def shutdown_simulator(
+        self,
+        device_name: Optional[str] = None,
+        shutdown_all: bool = False,
+        force: bool = True,
+    ) -> Tuple[bool, str]:
+        """Shut down a simulator. With force=True, also kills the Simulator app.
+
+        Priority for target device when shutdown_all is False:
+        1. device_name match
+        2. current self.udid
+        3. first booted simulator
+        """
+        if self._recording_process is not None:
+            self.stop_screen_recording()
+
+        messages: List[str] = []
+
+        if shutdown_all:
+            result = self._run_simctl(["shutdown", "all"], timeout=60)
+            if result.returncode == 0 or "No devices are booted" in (result.stderr or ""):
+                messages.append("Shut down all simulators")
+            else:
+                messages.append(f"simctl shutdown all: {result.stderr.strip() or result.stdout.strip()}")
+            self.udid = None
+        else:
+            target_udid = None
+            target_name = None
+
+            if device_name:
+                matched = self._match_device_by_name(device_name, self.list_simulators())
+                if not matched:
+                    return False, f"No simulator matching '{device_name}'"
+                target_udid = matched.get("udid")
+                target_name = matched.get("name")
+
+            if not target_udid and self.udid:
+                target_udid = self.udid
+                info = self.get_device_info()
+                target_name = info.get("name") if info else target_udid
+
+            if not target_udid:
+                booted = self.list_booted_simulators()
+                if booted:
+                    target_udid = booted[0].get("udid")
+                    target_name = booted[0].get("name", target_udid)
+
+            if not target_udid:
+                if force:
+                    killed = self._force_kill_simulator_app()
+                    return True, "No booted simulator; " + killed
+                return False, "No simulator to shut down"
+
+            result = self._run_simctl(["shutdown", target_udid], timeout=60)
+            label = target_name or target_udid
+            if result.returncode == 0 or "current state: Shutdown" in (result.stderr or ""):
+                messages.append(f"Shut down simulator: {label}")
+            else:
+                messages.append(
+                    f"simctl shutdown failed for {label}: "
+                    f"{result.stderr.strip() or result.stdout.strip()}"
+                )
+            if self.udid == target_udid:
+                self.udid = None
+
+        if force:
+            messages.append(self._force_kill_simulator_app())
+
+        return True, "; ".join(messages)
+
+    def _force_kill_simulator_app(self) -> str:
+        """Force-kill Simulator.app processes."""
+        result = subprocess.run(
+            ["killall", "-9", "Simulator"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode == 0:
+            return "Force-killed Simulator.app"
+        # killall returns 1 when no matching process
+        if "No matching processes" in (result.stderr or "") or result.returncode == 1:
+            return "Simulator.app was not running"
+        return f"killall Simulator: {result.stderr.strip() or 'failed'}"
 
     # -------------------------------------------------------------------------
     # Screenshots and UI Hierarchy
@@ -429,6 +556,116 @@ class SimulatorController:
         if result.returncode == 0:
             return True, "Location cleared"
         return False, result.stderr
+
+    # -------------------------------------------------------------------------
+    # Screen Recording
+    # -------------------------------------------------------------------------
+
+    def start_screen_recording(
+        self,
+        output_path: Optional[str] = None,
+        force: bool = True,
+    ) -> Tuple[bool, str]:
+        """Start recording the simulator display via simctl io recordVideo.
+
+        Recording continues until stop_screen_recording() is called (SIGINT).
+        """
+        if not self.udid:
+            return False, "No simulator connected"
+
+        if self._recording_process is not None and self._recording_process.poll() is None:
+            return False, f"Already recording to {self._recording_path}"
+
+        if not output_path:
+            output_path = tempfile.mktemp(suffix=".mp4")
+        else:
+            output_dir = os.path.dirname(output_path)
+            if output_dir:
+                os.makedirs(output_dir, exist_ok=True)
+
+        cmd = ["xcrun", "simctl", "io", self.udid, "recordVideo"]
+        if force:
+            cmd.append("--force")
+        cmd.append(output_path)
+
+        try:
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except OSError as e:
+            return False, f"Failed to start recording: {e}"
+
+        # Give simctl a moment to fail fast if the device is unavailable
+        time.sleep(0.4)
+        if process.poll() is not None:
+            stderr = (process.stderr.read() if process.stderr else "") or ""
+            stdout = (process.stdout.read() if process.stdout else "") or ""
+            return False, f"Recording exited immediately: {stderr.strip() or stdout.strip() or process.returncode}"
+
+        self._recording_process = process
+        self._recording_path = output_path
+        return True, f"Recording started: {output_path}"
+
+    def stop_screen_recording(self) -> Tuple[bool, str]:
+        """Stop an in-progress screen recording and finalize the video file."""
+        process = self._recording_process
+        path = self._recording_path
+
+        if process is None:
+            return False, "No active screen recording"
+
+        self._recording_process = None
+        self._recording_path = None
+
+        if process.poll() is not None:
+            if path and os.path.exists(path) and os.path.getsize(path) > 0:
+                return True, f"Recording already finished: {path}"
+            stderr = ""
+            try:
+                stderr = process.stderr.read() if process.stderr else ""
+            except Exception:
+                pass
+            return False, f"Recording process ended unexpectedly: {stderr.strip() or process.returncode}"
+
+        try:
+            process.send_signal(signal.SIGINT)
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+            return False, f"Timed out stopping recording; process killed. Partial file may exist at: {path}"
+        except Exception as e:
+            process.kill()
+            return False, f"Error stopping recording: {e}"
+
+        if path and os.path.exists(path) and os.path.getsize(path) > 0:
+            return True, f"Recording saved: {path}"
+        return False, f"Recording stopped but output missing or empty: {path}"
+
+    def record_screen(
+        self,
+        duration: float = 5.0,
+        output_path: Optional[str] = None,
+        force: bool = True,
+    ) -> Tuple[bool, str]:
+        """Record the simulator screen for a fixed duration, then stop."""
+        if duration <= 0:
+            return False, "duration must be > 0"
+
+        success, message = self.start_screen_recording(output_path=output_path, force=force)
+        if not success:
+            return False, message
+
+        try:
+            time.sleep(duration)
+        except Exception:
+            self.stop_screen_recording()
+            raise
+
+        return self.stop_screen_recording()
 
     # -------------------------------------------------------------------------
     # Utilities

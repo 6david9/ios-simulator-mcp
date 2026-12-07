@@ -48,13 +48,13 @@ def create_server() -> Server:
             ),
             Tool(
                 name="boot_simulator",
-                description="Boot a simulator. If no device specified, will use already booted simulator or boot the latest available iPhone",
+                description="Boot a simulator. If no device specified, uses an already booted simulator, otherwise boots iPhone 16 Pro (exact name match)",
                 inputSchema={
                     "type": "object",
                     "properties": {
                         "device_name": {
                             "type": "string",
-                            "description": "Optional device name to match (e.g., 'iPhone 15 Pro'). If not provided, uses booted simulator or boots latest iPhone",
+                            "description": "Optional exact device name (e.g., 'iPhone 16 Pro'). Matching is exact to avoid 'iPhone 17' selecting 'iPhone 17e'. If omitted, uses booted simulator or boots iPhone 16 Pro",
                         }
                     },
                 },
@@ -64,11 +64,80 @@ def create_server() -> Server:
                 description="Get information about the currently connected simulator (name, UDID, state, iOS version)",
                 inputSchema={"type": "object", "properties": {}},
             ),
+            Tool(
+                name="shutdown_simulator",
+                description="Force-close the iOS Simulator. Shuts down the current/matching device via simctl, and by default also killall -9 Simulator.app",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "device_name": {
+                            "type": "string",
+                            "description": "Optional device name to match (e.g., 'iPhone 16 Pro'). Defaults to current or first booted simulator",
+                        },
+                        "all": {
+                            "type": "boolean",
+                            "description": "If true, shut down all simulators",
+                            "default": False,
+                        },
+                        "force": {
+                            "type": "boolean",
+                            "description": "If true (default), also force-kill Simulator.app after simctl shutdown",
+                            "default": True,
+                        },
+                    },
+                },
+            ),
             # Screenshots and UI
             Tool(
                 name="screenshot",
                 description="Capture a screenshot of the simulator. Returns the image for visual inspection of the current UI state",
                 inputSchema={"type": "object", "properties": {}},
+            ),
+            Tool(
+                name="start_screen_recording",
+                description="Start recording the simulator screen to an .mp4 file. Call stop_screen_recording when finished. Prefer this when interactions must happen during the recording",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "output_path": {
+                            "type": "string",
+                            "description": "Optional output .mp4 path. Defaults to a temp file",
+                        },
+                        "force": {
+                            "type": "boolean",
+                            "description": "Overwrite existing output file if present (simctl --force). Default true",
+                            "default": True,
+                        },
+                    },
+                },
+            ),
+            Tool(
+                name="stop_screen_recording",
+                description="Stop the active simulator screen recording and finalize the video file. Returns the saved path",
+                inputSchema={"type": "object", "properties": {}},
+            ),
+            Tool(
+                name="record_screen",
+                description="Record the simulator screen for a fixed duration, then stop and return the video path. Use start/stop instead when you need to interact mid-recording",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "duration": {
+                            "type": "number",
+                            "description": "Recording duration in seconds (default: 5)",
+                            "default": 5.0,
+                        },
+                        "output_path": {
+                            "type": "string",
+                            "description": "Optional output .mp4 path. Defaults to a temp file",
+                        },
+                        "force": {
+                            "type": "boolean",
+                            "description": "Overwrite existing output file if present (simctl --force). Default true",
+                            "default": True,
+                        },
+                    },
+                },
             ),
             Tool(
                 name="get_ui_hierarchy",
@@ -320,6 +389,14 @@ def create_server() -> Server:
                     return [TextContent(type="text", text=json.dumps(info, indent=2))]
                 return [TextContent(type="text", text="Could not get device info")]
 
+            elif name == "shutdown_simulator":
+                success, message = simulator.shutdown_simulator(
+                    device_name=arguments.get("device_name"),
+                    shutdown_all=arguments.get("all", False),
+                    force=arguments.get("force", True),
+                )
+                return [TextContent(type="text", text=message)]
+
             # Screenshots and UI
             elif name == "screenshot":
                 # Auto-connect if needed
@@ -348,6 +425,33 @@ def create_server() -> Server:
                         return [TextContent(type="text", text=json.dumps(result, indent=2))]
                     return [TextContent(type="text", text=str(result))]
                 return [TextContent(type="text", text=f"Failed to get UI hierarchy: {result}")]
+
+            elif name == "start_screen_recording":
+                if not simulator.udid:
+                    success, msg = simulator.find_and_boot_simulator()
+                    if not success:
+                        return [TextContent(type="text", text=f"No simulator available: {msg}")]
+                success, message = simulator.start_screen_recording(
+                    output_path=arguments.get("output_path"),
+                    force=arguments.get("force", True),
+                )
+                return [TextContent(type="text", text=message)]
+
+            elif name == "stop_screen_recording":
+                success, message = simulator.stop_screen_recording()
+                return [TextContent(type="text", text=message)]
+
+            elif name == "record_screen":
+                if not simulator.udid:
+                    success, msg = simulator.find_and_boot_simulator()
+                    if not success:
+                        return [TextContent(type="text", text=f"No simulator available: {msg}")]
+                success, message = simulator.record_screen(
+                    duration=arguments.get("duration", 5.0),
+                    output_path=arguments.get("output_path"),
+                    force=arguments.get("force", True),
+                )
+                return [TextContent(type="text", text=message)]
 
             # Interactions
             elif name == "tap":
